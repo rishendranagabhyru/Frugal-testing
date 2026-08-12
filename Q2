@@ -1,0 +1,222 @@
+"""
+Q2: Cryptographic Replay Testing with HMAC-SHA512
+Complete implementation with Express mock server setup
+"""
+
+import requests
+import time
+import hmac
+import hashlib
+import json
+from datetime import datetime
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class CryptographicReplayTester:
+    def __init__(self, base_url="http://localhost:3001"):
+        self.base_url = base_url
+        self.transaction_id = None
+        self.nonce = None
+        self.server_timestamp = None
+        
+    def dynamic_sequence_chaining(self):
+        """Step 1: Execute POST to generate transaction"""
+        logger.info("Step 1: Dynamic Sequence Chaining")
+        logger.info("POST /api/v1/transaction")
+        
+        try:
+            response = requests.post(f"{self.base_url}/api/v1/transaction")
+            
+            if response.status_code == 201:
+                data = response.json()
+                self.transaction_id = data.get('transaction_id')
+                self.nonce = data.get('nonce')
+                self.server_timestamp = data.get('timestamp')
+                
+                logger.info(f"✓ Transaction created: {self.transaction_id}")
+                logger.info(f"✓ Nonce received: {self.nonce}")
+                logger.info(f"✓ Server timestamp: {self.server_timestamp}")
+                return True
+            else:
+                logger.error(f"✗ Failed to create transaction: {response.status_code}")
+                return False
+                
+        except Exception as e:
+            logger.error(f"✗ Connection error: {str(e)}")
+            return False
+    
+    def cryptographic_nonce_injection(self):
+        """Step 2: Generate HMAC-SHA512 authentication header"""
+        logger.info("\nStep 2: Cryptographic Nonce Injection")
+        
+        if not all([self.transaction_id, self.nonce, self.server_timestamp]):
+            logger.error("✗ Missing required nonce/timestamp from previous step")
+            return False, None
+        
+        try:
+            # Get second precision timestamp to match server validation
+            current_timestamp = int(time.time())
+            
+            # Create transaction body
+            transaction_body = json.dumps({
+                'transaction_id': self.transaction_id,
+                'nonce': self.nonce,
+                'amount': 100.50,
+                'currency': 'USD'
+            }, separators=(',', ':'))
+            
+            # Salt sequence (random for each request)
+            salt = str(int(time.time() * 1000) % 10000)
+            
+            # Calculate HMAC-SHA512
+            message = f"{transaction_body}:{current_timestamp}:{salt}"
+            secret = "test-secret-key".encode()
+            
+            x_frugal_mac = hmac.new(
+                secret,
+                message.encode(),
+                hashlib.sha512
+            ).hexdigest()
+            
+            logger.info(f"Message to hash: {message[:50]}...")
+            logger.info(f"X-Frugal-Mac: {x_frugal_mac[:32]}...")
+            logger.info(f"Timestamp (s): {current_timestamp}")
+            logger.info(f"Salt: {salt}")
+            
+            return True, {
+                'X-Frugal-Mac': x_frugal_mac,
+                'Timestamp': str(current_timestamp),
+                'Salt': salt,
+                'body': transaction_body
+            }
+            
+        except Exception as e:
+            logger.error(f"✗ HMAC calculation error: {str(e)}")
+            return False, None
+    
+    def replay_attack_vector(self, auth_header):
+        """Step 3: Resend identical payload within 150ms"""
+        logger.info("\nStep 3: Replay Attack Vector")
+        
+        # First request
+        logger.info("Sending initial PUT request...")
+        start_time = time.time()
+        
+        headers = {
+            'X-Frugal-Mac': auth_header['X-Frugal-Mac'],
+            'X-Timestamp': auth_header['Timestamp'],
+            'X-Salt': auth_header['Salt'],
+            'Content-Type': 'application/json'
+        }
+        
+        try:
+            response1 = requests.put(
+                f"{self.base_url}/api/v1/transaction/{self.transaction_id}",
+                data=auth_header['body'],
+                headers=headers
+            )
+            
+            logger.info(f"✓ First request status: {response1.status_code}")
+            first_time = time.time()
+            
+            # Immediately resend (within 150ms)
+            wait_time = (first_time - start_time) * 1000
+            logger.info(f"Time elapsed: {wait_time:.1f}ms")
+            
+            if wait_time < 150:
+                remaining = 150 - wait_time
+                logger.info(f"Resending within {remaining:.1f}ms window...")
+                
+                response2 = requests.put(
+                    f"{self.base_url}/api/v1/transaction/{self.transaction_id}",
+                    data=auth_header['body'],
+                    headers=headers
+                )
+                
+                replay_time = (time.time() - first_time) * 1000
+                logger.info(f"✓ Replay request status: {response2.status_code}")
+                logger.info(f"Time between requests: {replay_time:.1f}ms")
+                
+                return response1, response2, replay_time < 150
+            else:
+                logger.warning(f"✗ Replay window exceeded ({wait_time:.1f}ms)")
+                return response1, None, False
+                
+        except Exception as e:
+            logger.error(f"✗ Request error: {str(e)}")
+            return None, None, False
+    
+    def assertion_layer(self, response1, response2):
+        """Step 4: Validate replay detection"""
+        logger.info("\nStep 4: Assertion Layer - Replay Detection Validation")
+        
+        if response2 is None:
+            logger.warning("No replay response to validate")
+            return False
+        
+        logger.info(f"First request status: {response1.status_code}")
+        logger.info(f"Replay request status: {response2.status_code}")
+        
+        # Validate replay was rejected
+        if response2.status_code in [409, 422]:
+            logger.info(f"✓ PASS: Replay correctly rejected with {response2.status_code}")
+            logger.info(f"Response: {response2.text}")
+            return True
+        elif response2.status_code == 200:
+            logger.error("✗ FAIL: Backend accepted duplicate request (security vulnerability!)")
+            logger.error("CRITICAL: Replay attack was not detected!")
+            return False
+        else:
+            logger.warning(f"? Unexpected status code: {response2.status_code}")
+            return False
+
+async def run_replay_test():
+    """Main test execution"""
+    logger.info("=" * 80)
+    logger.info("Q2: Cryptographic Replay Testing with HMAC-SHA512")
+    logger.info("=" * 80)
+    
+    tester = CryptographicReplayTester()
+    
+    # Step 1: Dynamic Sequence Chaining
+    if not tester.dynamic_sequence_chaining():
+        logger.error("Failed at Step 1")
+        return
+    
+    # Step 2: Cryptographic Nonce Injection
+    success, auth_header = tester.cryptographic_nonce_injection()
+    if not success:
+        logger.error("Failed at Step 2")
+        return
+    
+    # Step 3: Replay Attack Vector
+    response1, response2, timing_ok = tester.replay_attack_vector(auth_header)
+    
+    # Step 4: Assertion Layer
+    replay_detected = tester.assertion_layer(response1, response2)
+    
+    # Summary
+    logger.info("\n" + "=" * 80)
+    logger.info("TEST SUMMARY - Q2 REPLAY TESTING")
+    logger.info("=" * 80)
+    
+    results = {
+        'test': 'Q2 Cryptographic Replay Testing',
+        'status': 'COMPLETED',
+        'step_1_transaction_created': tester.transaction_id is not None,
+        'step_2_hmac_generated': auth_header is not None,
+        'step_3_replay_sent': response2 is not None,
+        'step_3_timing_valid': timing_ok,
+        'step_4_replay_detected': replay_detected,
+        'overall_result': 'PASS' if replay_detected else 'FAIL',
+        'timestamp': datetime.now().isoformat()
+    }
+    
+    print(json.dumps(results, indent=2))
+    logger.info("=" * 80)
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(run_replay_test())
